@@ -10,7 +10,9 @@
 
 import type * as connection from "../connection.js";
 import type * as connector from "../connector.js";
+import type * as deviceSignIn from "../deviceSignIn.js";
 import type * as github_answers from "../github/answers.js";
+import type * as github_deviceState from "../github/deviceState.js";
 import type * as github_failure from "../github/failure.js";
 import type * as github_http_impl from "../github/http/impl.js";
 import type * as github_http_interface from "../github/http/interface.js";
@@ -34,7 +36,9 @@ import { anyApi, componentsGeneric } from "convex/server";
 const fullApi: ApiFromModules<{
   connection: typeof connection;
   connector: typeof connector;
+  deviceSignIn: typeof deviceSignIn;
   "github/answers": typeof github_answers;
+  "github/deviceState": typeof github_deviceState;
   "github/failure": typeof github_failure;
   "github/http/impl": typeof github_http_impl;
   "github/http/interface": typeof github_http_interface;

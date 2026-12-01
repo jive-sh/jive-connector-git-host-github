@@ -28,6 +28,8 @@ export interface IGitHubHttp {
   api(request: ApiRequest): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   /** GitHub's OAuth token endpoint, authenticated as the OAuth app. */
   oauthToken(form: Readonly<Record<string, string>>): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
+  deviceCode(scope: string): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
+  deviceToken(deviceCode: string): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
   /** Ends one access token. Never the app's whole grant, which would end every GitHub CLI sign-in the person has. */
   endToken(token: GitHubToken): Effect.fn.Return<GitHubAnswer, GitHubFailure>;
 }

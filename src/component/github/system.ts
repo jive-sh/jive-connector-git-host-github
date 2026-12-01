@@ -22,7 +22,8 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         : Effect.fail(new GitHubFailure({ message: PIN_UNSUPPORTED }));
   return {
     system: "github",
-    refusals: {},
+    refusals: signIn.deviceRefusals,
+    startDevice: () => run(signIn.startDevice),
     exchange: (input: { readonly blob: string }) => run(() => signIn.exchange(input)),
     refresh: (input: { readonly blob: string }) => run(() => signIn.refresh(input)),
     end: (input: { readonly token: GitHubToken }) => run(() => signIn.endToken(input.token)),
