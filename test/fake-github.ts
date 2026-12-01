@@ -1,0 +1,198 @@
+/**
+ * GitHub as this connector sees it, served on this machine: every address it calls, answering in the shapes GitHub
+ * answered on 2026-11-30 (GET /repos, /orgs, /rules/branches, /rulesets, /tarball, and the free plan's 403), and for
+ * what nobody may call in a test (creating, protecting, the OAuth exchange) in the shapes its API documents.
+ */
+
+export const CODE = "one-time-code";
+export const VERIFIER = "v".repeat(43);
+export const REDIRECT = "http://127.0.0.1:50000/callback";
+const CLIENT_ID = "178c6fc778ccc68e1d6a";
+const UPGRADE = { message: "Upgrade to GitHub Pro or make this repository public to enable this feature.", status: "403" };
+
+export interface FakeRuleset {
+  readonly id: number;
+  readonly enforcement: string;
+  readonly bypass_actors?: ReadonlyArray<unknown>;
+  readonly rules: ReadonlyArray<{ readonly type: string }>;
+}
+
+export interface FakeRepository {
+  id: number;
+  owner: string;
+  name: string;
+  visibility: string;
+  default_branch: string;
+  rulesets: ReadonlyArray<FakeRuleset>;
+  classic: { enforce_admins: { enabled: boolean }; allow_force_pushes: { enabled: boolean }; allow_deletions: { enabled: boolean } } | null;
+}
+
+export interface Seen {
+  readonly method: string;
+  readonly path: string;
+  readonly authorization: string | null;
+  readonly body: string;
+}
+
+export class FakeGitHub {
+  seen: Array<Seen> = [];
+  repositories: Array<FakeRepository> = [];
+  /** Old name to the repository it became. */
+  renamed = new Map<string, string>();
+  /** A name GitHub answers with another repository, without a redirect. */
+  answeredAs = new Map<string, FakeRepository>();
+  /** Lists rules of rulesets that aren't enforced, which GitHub says it doesn't. */
+  listsInactiveRules = false;
+  plans = new Map<string, string | null>([["acme", "team"], ["freebies", "free"], ["quiet", null]]);
+  organizationDefaultBranch = "main";
+  grantedScope = "read:org,repo";
+  expires = true;
+  tokens = new Set<string>(["good-token"]);
+  refreshTokens = new Set<string>();
+  ended: Array<string> = [];
+  userBroken = false;
+  rulesetRefusal: { readonly status: number; readonly message: string } | null = null;
+  rulesetIgnored = false;
+  archiveLocation: ((owner: string, name: string, ref: string) => string) | null = null;
+  createRace = false;
+  private next = 1;
+  private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
+
+  get address(): string {
+    return `http://127.0.0.1:${this.server.port}`;
+  }
+
+  stop(): void {
+    this.server.stop(true);
+  }
+
+  add(repository: Partial<FakeRepository> & { readonly owner: string; readonly name: string }): FakeRepository {
+    const added: FakeRepository = { id: 1000 + this.repositories.length, visibility: "public", default_branch: "main", rulesets: [], classic: null, ...repository };
+    this.repositories.push(added);
+    return added;
+  }
+
+  requests(method: string): ReadonlyArray<string> {
+    return this.seen.filter((one) => one.method === method).map((one) => one.path);
+  }
+
+  private issue(): Response {
+    const token = `issued-token-${this.next}`;
+    const refresh = `refresh-token-${this.next}`;
+    this.next += 1;
+    this.tokens.add(token);
+    if (this.expires) this.refreshTokens.add(refresh);
+    return Response.json({
+      access_token: token, token_type: "bearer", scope: this.grantedScope,
+      ...(this.expires ? { expires_in: 28800, refresh_token: refresh, refresh_token_expires_in: 15897600 } : {}),
+    });
+  }
+
+  private json(repository: FakeRepository): Record<string, unknown> {
+    return {
+      id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: repository.visibility !== "public", visibility: repository.visibility,
+      owner: { login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false,
+    };
+  }
+
+  private find(owner: string, name: string): FakeRepository | undefined {
+    return this.repositories.find((one) => one.owner.toLowerCase() === owner.toLowerCase() && one.name.toLowerCase() === name.toLowerCase());
+  }
+
+  private async answer(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const body = await request.text();
+    const authorization = request.headers.get("authorization");
+    this.seen.push({ method: request.method, path: url.pathname, authorization, body });
+    if (request.method === "POST" && url.pathname === "/login/oauth/access_token") return this.oauth(new URLSearchParams(body));
+    const parts = url.pathname.slice(1).split("/").map(decodeURIComponent);
+    if (request.method === "DELETE" && parts[0] === "applications") {
+      if (authorization === null || !authorization.startsWith("Basic ") || parts[1] !== CLIENT_ID || parts[2] !== "token") return Response.json({ message: "Not Found" }, { status: 404 });
+      const token = String(JSON.parse(body).access_token);
+      if (!this.tokens.delete(token)) return Response.json({ message: "Not Found" }, { status: 404 });
+      this.ended.push(token);
+      return new Response(null, { status: 204 });
+    }
+    if (authorization === null || !this.tokens.has(authorization.replace(/^Bearer /, ""))) return Response.json({ message: "Bad credentials", status: "401" }, { status: 401 });
+    return this.api(request.method, parts, body === "" ? {} : JSON.parse(body), url.searchParams);
+  }
+
+  private oauth(form: URLSearchParams): Response {
+    if (form.get("client_id") !== CLIENT_ID || form.get("client_secret") === null) return Response.json({ error: "incorrect_client_credentials" });
+    if (form.get("grant_type") === "refresh_token") {
+      // Single use, as GitHub's are: the token a refresh token came with stops working with it.
+      const used = form.get("refresh_token") ?? "";
+      if (!this.refreshTokens.delete(used)) return Response.json({ error: "bad_refresh_token" });
+      this.tokens.delete(used.replace("refresh", "issued"));
+      return this.issue();
+    }
+    if (form.get("code") !== CODE || form.get("code_verifier") !== VERIFIER || form.get("redirect_uri") !== REDIRECT) return Response.json({ error: "bad_verification_code" });
+    return this.issue();
+  }
+
+  private api(method: string, parts: ReadonlyArray<string>, body: any, query: URLSearchParams): Response {
+    const notFound = () => Response.json({ message: "Not Found", status: "404" }, { status: 404 });
+    const page = (items: ReadonlyArray<unknown>) => {
+      const size = Number(query.get("per_page") ?? "30");
+      const from = (Number(query.get("page") ?? "1") - 1) * size;
+      return Response.json(items.slice(from, from + size));
+    };
+    if (parts[0] === "user") {
+      if (parts[1] === "orgs") return page([...this.plans.keys()].map((login) => ({ login })));
+      return this.userBroken ? Response.json({ message: "Server Error" }, { status: 500 }) : Response.json({ id: 42, login: "Person" });
+    }
+    if (parts[0] === "orgs") {
+      const login = [...this.plans.keys()].find((name) => name.toLowerCase() === parts[1]!.toLowerCase());
+      if (login === undefined) return notFound();
+      const plan = this.plans.get(login);
+      if (parts[2] === undefined) return Response.json({ id: 1, login, html_url: `https://github.com/${login}`, ...(plan === null ? {} : { plan: { name: plan } }) });
+      const own = this.repositories.filter((one) => one.owner === login);
+      if (method === "GET") return page(own.map((one) => this.json(one)));
+      if (this.createRace) {
+        this.add({ owner: login, name: body.name, visibility: body.visibility });
+        return Response.json({ message: "Repository creation failed.", errors: [{ message: "name already exists on this account" }] }, { status: 422 });
+      }
+      return Response.json(this.json(this.add({ owner: login, name: body.name, visibility: body.visibility, default_branch: this.organizationDefaultBranch })), { status: 201 });
+    }
+    if (parts[0] !== "repos") return notFound();
+    const moved = this.renamed.get(`${parts[1]}/${parts[2]}`);
+    if (moved !== undefined) return new Response(null, { status: 301, headers: { location: `${this.address}/repositories/7` } });
+    const repository = this.answeredAs.get(`${parts[1]}/${parts[2]}`) ?? this.find(parts[1]!, parts[2]!);
+    if (repository === undefined) return notFound();
+    return this.repository(method, repository, parts.slice(3), body);
+  }
+
+  private repository(method: string, repository: FakeRepository, rest: ReadonlyArray<string>, body: any): Response {
+    const free = repository.visibility !== "public" && (this.plans.get(repository.owner) ?? "free") === "free";
+    if (rest.length === 0) {
+      if (method === "PATCH") Object.assign(repository, body);
+      return Response.json(this.json(repository));
+    }
+    if (rest[0] === "tarball") {
+      const location = this.archiveLocation ?? ((owner, name, ref) => `https://codeload.github.com/${owner}/${name}/legacy.tar.gz/${ref}?token=ARCHIVE`);
+      return new Response(null, { status: 302, headers: { location: location(repository.owner, repository.name, rest[1]!) } });
+    }
+    if (rest[0] === "rules" || rest[0] === "rulesets" || rest[2] === "protection") {
+      if (free) return Response.json(UPGRADE, { status: 403 });
+    }
+    if (rest[0] === "rules") return Response.json(repository.rulesets.filter((one) => this.listsInactiveRules || one.enforcement === "active").flatMap((one) => one.rules.map(({ type }) => ({ type, ruleset_source_type: "Repository", ruleset_id: one.id }))));
+    if (rest[0] === "rulesets" && method === "GET") {
+      const ruleset = repository.rulesets.find((one) => String(one.id) === rest[1]);
+      return ruleset === undefined ? Response.json({ message: "Not Found" }, { status: 404 }) : Response.json(ruleset);
+    }
+    if (rest[0] === "rulesets") {
+      if (this.rulesetRefusal !== null) return Response.json({ message: this.rulesetRefusal.message }, { status: this.rulesetRefusal.status });
+      const added = { id: 100 + repository.rulesets.length, enforcement: body.enforcement, bypass_actors: body.bypass_actors, rules: body.rules, name: body.name, conditions: body.conditions };
+      if (!this.rulesetIgnored) repository.rulesets = [...repository.rulesets, added];
+      return Response.json(added, { status: 201 });
+    }
+    if (rest[0] === "branches" && rest[2] === "protection") {
+      return repository.classic === null ? Response.json({ message: "Branch not protected", status: "404" }, { status: 404 }) : Response.json(repository.classic);
+    }
+    if (rest[0] === "branches" && rest[2] === "rename") {
+      repository.default_branch = body.new_name;
+      return Response.json({ name: body.new_name }, { status: 201 });
+    }
+    return Response.json({ message: "Not Found" }, { status: 404 });
+  }
+}

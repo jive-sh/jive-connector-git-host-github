@@ -1,0 +1,252 @@
+import { Effect, Option, Schema, pipe } from "effect";
+import { decoded, isMissing, reasonOf, succeeded, unexpected } from "./answers";
+import { GitHubFailure } from "./failure";
+import { GitHubHttp, type GitHubToken } from "./http/interface";
+import { isArchiveRef, isOrganizationName, isRepositoryName, parseRepositoryId, repositoryId, type RepositoryName } from "./names";
+import * as organizations from "./organizations";
+import { pages } from "./pages";
+import { isProtected, protect } from "./protection";
+
+const WEB = "https://github.com";
+/** Where GitHub sends an archive's download. */
+const ARCHIVE_HOST = "codeload.github.com";
+/** "For private repositories, these links are temporary and expire after five minutes." */
+const ARCHIVE_LINK_MS = 5 * 60 * 1000;
+/** How many of a listing's repositories are read at once. */
+const LISTED_AT_ONCE = 4;
+const RETRY_SECONDS = 5;
+
+/** A repository as GitHub sends it. `internal` is an enterprise's own visibility, which no spec can ask for. */
+const GitHubRepository = Schema.Struct({
+  /** GitHub's own, and the repository's for good: a rename keeps it, and no later repository gets it. */
+  id: Schema.Number,
+  full_name: Schema.String,
+  name: Schema.String,
+  owner: Schema.Struct({ login: Schema.String }),
+  visibility: Schema.String,
+  default_branch: Schema.String,
+  html_url: Schema.String,
+});
+type GitHubRepository = typeof GitHubRepository.Type;
+const One = Schema.fromJsonString(GitHubRepository);
+const Many = Schema.fromJsonString(Schema.Array(GitHubRepository));
+
+export interface Spec {
+  readonly organization: string;
+  readonly name: string;
+  readonly visibility: "public" | "private";
+  readonly defaultBranch: string;
+}
+
+export interface Changes {
+  readonly name?: string;
+  readonly visibility?: "public" | "private";
+  readonly protected?: true;
+}
+
+export interface Repository {
+  readonly id: string;
+  readonly immutableId: string;
+  readonly organization: string;
+  readonly name: string;
+  readonly visibility: "public" | "private";
+  readonly defaultBranch: string;
+  readonly protected: boolean;
+  readonly url: string;
+}
+
+type Ready = { readonly status: "ready"; readonly resource: Repository };
+type Refused = { readonly status: "refused"; readonly reason: string };
+type Missing = { readonly status: "missing" };
+type InProgress = { readonly status: "inProgress"; readonly retryAfterSeconds: number };
+type PersonNeeded = { readonly status: "personNeeded"; readonly reason: string; readonly url: string };
+
+export interface NamedRepository {
+  readonly token: GitHubToken;
+  readonly id: string;
+}
+
+const refused = (reason: string): Refused => ({ status: "refused", reason });
+
+/** Everything that isn't public is private to a caller: nothing treats an internal repository as open. */
+const visibilityOf = (repository: GitHubRepository): "public" | "private" => repository.visibility === "public" ? "public" : "private";
+
+const immutableIdOf = (repository: GitHubRepository): string => String(repository.id);
+
+const branchOf = (token: GitHubToken, repository: GitHubRepository) => ({
+  token,
+  repository: { owner: repository.owner.login, name: repository.name },
+  branch: repository.default_branch,
+});
+
+function* resourceOf(token: GitHubToken, repository: GitHubRepository): Effect.fn.Return<Repository, GitHubFailure, GitHubHttp> {
+  return {
+    id: repositoryId({ owner: repository.owner.login, name: repository.name }),
+    immutableId: immutableIdOf(repository),
+    organization: repository.owner.login,
+    name: repository.name,
+    visibility: visibilityOf(repository),
+    defaultBranch: repository.default_branch,
+    protected: yield* isProtected(branchOf(token, repository)),
+    url: repository.html_url,
+  };
+}
+
+/** The repository of exactly this name. GitHub answers an old name with the renamed repository, which isn't it. */
+function* read(token: GitHubToken, repository: RepositoryName): Effect.fn.Return<Option.Option<GitHubRepository>, GitHubFailure, GitHubHttp> {
+  const doing = "reading the repository";
+  const http = yield* GitHubHttp;
+  const answer = yield* http.api({ token, method: "GET", path: ["repos", repository.owner, repository.name] });
+  if (isMissing(answer)) return Option.none();
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing });
+  const body = yield* decoded({ schema: One, answer, doing });
+  return body.full_name.toLowerCase() === repositoryId(repository) ? Option.some(body) : Option.none();
+}
+
+function* readByName({ token, id }: NamedRepository): Effect.fn.Return<Option.Option<GitHubRepository>, GitHubFailure, GitHubHttp> {
+  const maybeName = parseRepositoryId(id);
+  if (Option.isNone(maybeName)) return Option.none();
+  return yield* read(token, maybeName.value);
+}
+
+/** The repository with its default branch protected, or why GitHub won't. */
+function* finished(token: GitHubToken, repository: GitHubRepository): Effect.fn.Return<Ready | Refused, GitHubFailure, GitHubHttp> {
+  const outcome = yield* protect(branchOf(token, repository));
+  if (outcome.status === "refused") return outcome;
+  return { status: "ready", resource: yield* resourceOf(token, repository) };
+}
+
+/** Gives the first commit's branch the name the spec asks for. The organization's own setting names it. */
+function* nameDefaultBranch(token: GitHubToken, repository: GitHubRepository, branch: string): Effect.fn.Return<Option.Option<Refused>, GitHubFailure, GitHubHttp> {
+  if (repository.default_branch === branch) return Option.none();
+  const http = yield* GitHubHttp;
+  const answer = yield* http.api({
+    token,
+    method: "POST",
+    path: ["repos", repository.owner.login, repository.name, "branches", repository.default_branch, "rename"],
+    body: { new_name: branch },
+  });
+  return succeeded(answer) ? Option.none() : Option.some(refused(`GitHub refused to name the default branch ${branch}: ${reasonOf(answer)}`));
+}
+
+/**
+ * Creates the repository with its default branch protected. One that already exists is never overwritten: it is
+ * answered when it is what the spec asks for, after finishing the protection a call that stopped halfway left undone.
+ */
+export function* create({ token, spec }: { readonly token: GitHubToken; readonly spec: Spec }): Effect.fn.Return<Ready | Refused | InProgress, GitHubFailure, GitHubHttp> {
+  if (!isOrganizationName(spec.organization) || !isRepositoryName(spec.name)) return refused(`"${spec.organization}/${spec.name}" isn't a name GitHub gives a repository`);
+  if (!isArchiveRef(spec.defaultBranch)) return refused(`"${spec.defaultBranch}" isn't a name for a default branch`);
+  const maybeExisting = yield* read(token, { owner: spec.organization, name: spec.name });
+  if (Option.isSome(maybeExisting)) {
+    const existing = maybeExisting.value;
+    if (visibilityOf(existing) !== spec.visibility) return refused(`${existing.full_name} exists and is ${existing.visibility}, not ${spec.visibility}`);
+    if (existing.default_branch !== spec.defaultBranch) return refused(`${existing.full_name} exists and its default branch is ${existing.default_branch}, not ${spec.defaultBranch}`);
+    return yield* finished(token, existing);
+  }
+
+  const maybeOrganization = yield* organizations.found({ token, id: spec.organization });
+  if (Option.isNone(maybeOrganization)) return refused(`GitHub has no organization ${spec.organization} that the connected account can see`);
+  // Asked before anything is created, because the sign-in can't delete what it created.
+  if (spec.visibility === "private" && (maybeOrganization.value.plan ?? "free") === "free") {
+    return refused(`GitHub's free plan doesn't protect a private repository's branches, and ${spec.organization} is on it or doesn't show its plan. Nothing was created.`);
+  }
+
+  const http = yield* GitHubHttp;
+  const answer = yield* http.api({
+    token,
+    method: "POST",
+    path: ["orgs", spec.organization, "repos"],
+    // A branch can be protected only once it exists, so GitHub makes the first commit.
+    body: { name: spec.name, visibility: spec.visibility, auto_init: true },
+  });
+  if (answer.status === 403 || answer.status === 404) return refused(`GitHub refused to create ${spec.organization}/${spec.name}: ${reasonOf(answer)}`);
+  if (answer.status === 422) {
+    // Another call may have created it since it was read: the next call answers about that one.
+    return Option.isSome(yield* read(token, { owner: spec.organization, name: spec.name }))
+      ? { status: "inProgress", retryAfterSeconds: RETRY_SECONDS }
+      : refused(`GitHub refused to create ${spec.organization}/${spec.name}: ${reasonOf(answer)}`);
+  }
+  if (!succeeded(answer)) return yield* unexpected({ answer, doing: "creating the repository" });
+  const created = yield* decoded({ schema: One, answer, doing: "creating the repository" });
+  const maybeRefused = yield* nameDefaultBranch(token, created, spec.defaultBranch);
+  if (Option.isSome(maybeRefused)) return maybeRefused.value;
+  return yield* finished(token, { ...created, default_branch: spec.defaultBranch });
+}
+
+export function* get(named: NamedRepository): Effect.fn.Return<{ readonly status: "found"; readonly resource: Repository } | Missing, GitHubFailure, GitHubHttp> {
+  const maybeRepository = yield* readByName(named);
+  return Option.isNone(maybeRepository) ? { status: "missing" } : { status: "found", resource: yield* resourceOf(named.token, maybeRepository.value) };
+}
+
+export function* list({ token, parent }: { readonly token: GitHubToken; readonly parent: { readonly organization: string } }): Effect.fn.Return<ReadonlyArray<Repository>, GitHubFailure, GitHubHttp> {
+  if (!isOrganizationName(parent.organization)) return yield* new GitHubFailure({ message: `"${parent.organization}" isn't a name GitHub gives an organization` });
+  const repositories = yield* pages({ token, path: ["orgs", parent.organization, "repos"], schema: Many, doing: `listing ${parent.organization}'s repositories` });
+  return yield* Effect.forEach(repositories, (repository) => Effect.gen(() => resourceOf(token, repository)), { concurrency: LISTED_AT_ONCE });
+}
+
+/**
+ * Changes the repository. Protection comes first and the name last, so a call GitHub refuses halfway leaves the
+ * repository under the id it was asked by, and no less protected than it was.
+ */
+export function* update({ token, id, changes }: NamedRepository & { readonly changes: Changes }): Effect.fn.Return<Ready | Refused | Missing, GitHubFailure, GitHubHttp> {
+  const maybeRepository = yield* readByName({ token, id });
+  if (Option.isNone(maybeRepository)) return { status: "missing" };
+  let repository = maybeRepository.value;
+  if (changes.name !== undefined && !isRepositoryName(changes.name)) return refused(`"${changes.name}" isn't a name GitHub gives a repository`);
+  if (changes.visibility === "private" && visibilityOf(repository) === "public") {
+    const maybeOrganization = yield* organizations.found({ token, id: repository.owner.login });
+    const plan = pipe(maybeOrganization, Option.match({ onNone: () => null, onSome: (organization) => organization.plan }));
+    if ((plan ?? "free") === "free") return refused(`GitHub's free plan doesn't protect a private repository's branches, so making ${repository.full_name} private would end its protection. Nothing was changed.`);
+  }
+  if (changes.protected === true) {
+    const outcome = yield* protect(branchOf(token, repository));
+    if (outcome.status === "refused") return outcome;
+  }
+  for (const change of [
+    ...(changes.visibility === undefined || changes.visibility === visibilityOf(repository) ? [] : [{ visibility: changes.visibility }]),
+    ...(changes.name === undefined || changes.name === repository.name ? [] : [{ name: changes.name }]),
+  ]) {
+    const http = yield* GitHubHttp;
+    const answer = yield* http.api({ token, method: "PATCH", path: ["repos", repository.owner.login, repository.name], body: change });
+    if (answer.status === 403 || answer.status === 422) return refused(`GitHub refused to change ${repository.full_name}: ${reasonOf(answer)}`);
+    if (!succeeded(answer)) return yield* unexpected({ answer, doing: "changing the repository" });
+    repository = yield* decoded({ schema: One, answer, doing: "changing the repository" });
+  }
+  return { status: "ready", resource: yield* resourceOf(token, repository) };
+}
+
+/** Deleting needs `delete_repo`, which no connection asks for. */
+export function* remove(named: NamedRepository): Effect.fn.Return<Missing | PersonNeeded, GitHubFailure, GitHubHttp> {
+  const maybeRepository = yield* readByName(named);
+  if (Option.isNone(maybeRepository)) return { status: "missing" };
+  const { full_name } = maybeRepository.value;
+  return { status: "personNeeded", reason: `Jive's sign-in can't delete a repository: delete ${full_name} at the end of its settings page`, url: `${WEB}/${full_name}/settings` };
+}
+
+/**
+ * The address GitHub gives for one ref's source, for a private repository good for five minutes. GitHub's
+ * redirect is read, never followed, and is answered only if it is an archive of exactly this repository.
+ */
+export function* archiveLink({ token, id, ref }: NamedRepository & { readonly ref: string }): Effect.fn.Return<
+  { readonly status: "issued"; readonly url: string; readonly expiresAt: number | null } | Missing | Refused,
+  GitHubFailure,
+  GitHubHttp
+> {
+  const maybeName = parseRepositoryId(id);
+  if (Option.isNone(maybeName)) return { status: "missing" };
+  if (!isArchiveRef(ref)) return refused(`"${ref}" isn't a branch, a tag or a whole commit hash of the repository`);
+  const { owner, name } = maybeName.value;
+  const http = yield* GitHubHttp;
+  const askedAt = Date.now();
+  const answer = yield* http.api({ token, method: "GET", path: ["repos", owner, name, "tarball", ref] });
+  if (answer.status === 404) return { status: "missing" };
+  if (answer.status !== 302 || answer.location === null || !URL.canParse(answer.location)) {
+    return isMissing(answer) ? { status: "missing" } : yield* unexpected({ answer, doing: "asking for the archive" });
+  }
+  const url = new URL(answer.location);
+  const archiveOf = `/${repositoryId({ owner, name })}/legacy.tar.gz/`;
+  // A renamed repository's old name answers with the address of the one it became, which no grant here names.
+  if (url.protocol !== "https:" || url.host !== ARCHIVE_HOST || !url.pathname.toLowerCase().startsWith(archiveOf)) return { status: "missing" };
+  // A public repository's link carries no token, and doesn't end.
+  return { status: "issued", url: url.href, expiresAt: url.searchParams.has("token") ? askedAt + ARCHIVE_LINK_MS : null };
+}

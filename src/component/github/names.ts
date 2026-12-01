@@ -1,0 +1,39 @@
+import { Option } from "effect";
+
+/** GitHub's own rules for what it names, checked before a name reaches an address. */
+
+const ORGANIZATION = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const REPOSITORY = /^[A-Za-z0-9._-]{1,100}$/;
+const FULL_COMMIT = /^[0-9a-f]{40}$/;
+/** Git lets any prefix of a commit's hash name it, so a short one could name a commit only a fork has. */
+const SHORT_COMMIT = /^[0-9a-fA-F]{4,39}$/;
+const REF_CHARACTERS = /^[A-Za-z0-9._/+-]{1,200}$/;
+
+export interface RepositoryName {
+  readonly owner: string;
+  readonly name: string;
+}
+
+export const isOrganizationName = (name: string): boolean => ORGANIZATION.test(name);
+
+export const isRepositoryName = (name: string): boolean => REPOSITORY.test(name) && name !== "." && name !== "..";
+
+export const parseRepositoryId = (id: string): Option.Option<RepositoryName> => {
+  const [owner, name, ...rest] = id.split("/");
+  if (owner === undefined || name === undefined || rest.length > 0) return Option.none();
+  return isOrganizationName(owner) && isRepositoryName(name) ? Option.some({ owner, name }) : Option.none();
+};
+
+/** The id grants and calls name a repository by. GitHub ignores the case of both parts. */
+export const repositoryId = ({ owner, name }: RepositoryName): string => `${owner}/${name}`.toLowerCase();
+
+/**
+ * A branch, a tag or a whole commit hash of the repository. Not a pull request's ref, whose code anyone may have
+ * written, and not a path: GitHub answers `tarball/..%2F..%2Fother%2Ftarball%2Fmain` with another repository's address.
+ */
+export const isArchiveRef = (ref: string): boolean =>
+  REF_CHARACTERS.test(ref)
+  && ref.split("/").every((part) => part !== "" && !part.startsWith(".") && !part.endsWith(".lock"))
+  && !ref.includes("..")
+  && !/^(refs\/)?pull\//.test(ref)
+  && (FULL_COMMIT.test(ref) || !SHORT_COMMIT.test(ref));
