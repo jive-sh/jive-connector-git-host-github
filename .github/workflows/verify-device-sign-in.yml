@@ -1,0 +1,27 @@
+name: Verify GitHub device sign-in
+
+on:
+  push:
+    branches: [verify/github-device-sign-in-20261201]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CONVEX_AGENT_MODE: anonymous
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run codegen
+      - uses: actions/upload-artifact@v4
+        with:
+          name: generated-component
+          path: src/component/_generated
+          if-no-files-found: error
+      - run: bun run jive:cicd:build
+      - run: bun run jive:cicd:audit

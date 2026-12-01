@@ -50,6 +50,27 @@ class GitHubHttpImpl implements IGitHubHttp {
     });
   }
 
+  *deviceCode(scope: string): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    return yield* this.deviceRequest("/login/device/code", { scope });
+  }
+
+  *deviceToken(deviceCode: string): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    return yield* this.deviceRequest("/login/oauth/access_token", {
+      device_code: deviceCode,
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+    });
+  }
+
+  private *deviceRequest(path: string, form: Readonly<Record<string, string>>): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
+    return yield* this.send({
+      request: pipe(
+        HttpClientRequest.post(this.addresses.web + path),
+        HttpClientRequest.bodyUrlParams({ client_id: OAUTH_CLIENT_ID, ...form }),
+      ),
+      named: `POST ${path}`,
+    });
+  }
+
   *endToken(token: GitHubToken): Effect.fn.Return<GitHubAnswer, GitHubFailure> {
     return yield* this.send({
       request: pipe(
