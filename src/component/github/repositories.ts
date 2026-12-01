@@ -228,13 +228,13 @@ export function* remove(named: NamedRepository): Effect.fn.Return<Missing | Pers
  * redirect is read, never followed, and is answered only if it is an archive of exactly this repository.
  */
 export function* archiveLink({ token, id, ref }: NamedRepository & { readonly ref: string }): Effect.fn.Return<
-  { readonly status: "issued"; readonly url: string; readonly expiresAt: number | null } | Missing | Refused,
+  { readonly status: "issued"; readonly url: string; readonly expiresAt: number | null } | Missing,
   GitHubFailure,
   GitHubHttp
 > {
   const maybeName = parseRepositoryId(id);
   if (Option.isNone(maybeName)) return { status: "missing" };
-  if (!isArchiveRef(ref)) return refused(`"${ref}" isn't a branch, a tag or a whole commit hash of the repository`);
+  if (!isArchiveRef(ref)) return yield* new GitHubFailure({ message: "The ref must be a branch, tag or whole commit hash of the repository" });
   const { owner, name } = maybeName.value;
   const http = yield* GitHubHttp;
   const askedAt = Date.now();
