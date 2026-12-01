@@ -327,7 +327,7 @@ describe("repositories.archiveLink", () => {
     { name: "a short commit hash", ref: "deadbee" },
   ])("refuses a ref that is $name, and GitHub isn't asked", async ({ ref }) => {
     github.add({ owner: "acme", name: "site" });
-    expect((await link(ref)).status).toBe("refused");
+    expect(await failure(system.resources.repository.archiveLink({ token, immutableIds, id: "acme/site", ref }))).toContain("branch, tag or whole commit hash");
     expect(github.seen).toEqual([]);
   });
 
