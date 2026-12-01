@@ -113,7 +113,7 @@ export const poll = action({
       if (answer.status === "connected") {
         result = {
           status: "connected", account: answer.account.name,
-          ...(answer.previousNotEnded === undefined ? {} : { previousNotEnded: answer.previousNotEnded }),
+          ...("previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? { previousNotEnded: answer.previousNotEnded } : {}),
         };
       } else {
         switch (answer.reason) {

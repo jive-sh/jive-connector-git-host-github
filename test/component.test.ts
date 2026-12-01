@@ -2,13 +2,14 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import schema from "../src/component/schema";
-import { CODE, FakeGitHub, REDIRECT, VERIFIER } from "./fake-github";
+import { CODE, DEVICE_CODE, FakeGitHub, REDIRECT, USER_CODE, VERIFIER } from "./fake-github";
 
 /** The component's own functions on an in-memory Convex: the check in front of GitHub, and GitHub behind it. */
 
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/connection.ts": () => import("../src/component/connection"),
+  "/convex/deviceSignIn.ts": () => import("../src/component/deviceSignIn"),
   "/convex/organizations.ts": () => import("../src/component/organizations"),
   "/convex/repositories.ts": () => import("../src/component/repositories"),
 };
@@ -44,6 +45,67 @@ beforeEach(async () => {
 afterAll(() => {
   github?.stop();
   for (const [name, value] of before) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+});
+
+describe("GitHub device authorization", () => {
+  const start = (organization = "org") => run("deviceSignIn:start", { owner: "owner", organization });
+  const uses = [{ organization: "org", reach: ["acme"] }, { organization: "org2", reach: ["freebies"] }];
+  const poll = (requestId: string, owner = "owner", available = uses) => run("deviceSignIn:poll", { owner, requestId, uses: available });
+  const permitPoll = () => t.run(async ({ db }) => {
+    const row = await db.query("deviceSignIns").unique();
+    if (row?.state.status !== "waiting") throw new Error("Expected pending authorization");
+    await db.patch(row._id, { state: { ...row.state, pollAt: Date.now() - 1 } });
+  });
+
+  test("shows only the user code, binds polling to the starting account and organization, and seals approval once", async () => {
+    const begun = await start();
+    expect(begun).toMatchObject({ status: "started", userCode: USER_CODE, verificationUrl: "https://github.com/login/device", pollAfterMs: 5000 });
+    expect(JSON.stringify(begun)).not.toContain(DEVICE_CODE);
+    const row = await t.run(({ db }) => db.query("deviceSignIns").unique());
+    expect(JSON.stringify(row)).not.toContain(DEVICE_CODE);
+    expect(await start()).toMatchObject({ status: "started", requestId: begun.requestId });
+    expect(await start("org2")).toMatchObject({ status: "refused" });
+    expect(await poll(begun.requestId, "different-owner")).toMatchObject({ status: "refused" });
+    expect(await poll(begun.requestId, "owner", uses.slice(1))).toMatchObject({ status: "refused" });
+    expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
+    expect(github.requests("POST")).toEqual(["/login/device/code"]);
+    expect(new URLSearchParams(github.seen[0]?.body).get("scope")).toBe("repo read:org offline_access");
+
+    await permitPoll();
+    expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 5000 });
+    await permitPoll();
+    github.deviceResult = "slow_down";
+    expect(await poll(begun.requestId)).toEqual({ status: "pending", pollAfterMs: 10000 });
+    expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
+    expect(github.requests("POST")).toEqual(["/login/device/code", "/login/oauth/access_token", "/login/oauth/access_token"]);
+
+    await permitPoll();
+    github.deviceResult = "approved";
+    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: "Person" });
+    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: "Person" });
+    const recorded = await t.run(async ({ db }) => ({ request: await db.query("deviceSignIns").unique(), uses: await db.query("connectionUses").collect() }));
+    expect(recorded.uses.map(({ organization }) => organization).sort()).toEqual(["org", "org2"]);
+    expect(recorded.request?.state).toEqual({ status: "finished", result: { status: "connected", account: "Person" } });
+    expect(github.requests("POST").filter((path) => path === "/login/oauth/access_token")).toHaveLength(3);
+    expect(github.ended).toEqual(["issued-token-1"]);
+  });
+
+  test.each([
+    ["access_denied", "denied"],
+    ["expired_token", "expired"],
+  ] as const)("reports GitHub %s without replacing a connection", async (gitHubAnswer, expected) => {
+    const begun = await start();
+    await permitPoll();
+    github.deviceResult = gitHubAnswer;
+    expect(await poll(begun.requestId)).toMatchObject({ status: expected });
+    expect(github.ended).toEqual([]);
+  });
+
+  test("refuses a verification page outside GitHub", async () => {
+    github.deviceVerificationUrl = "https://example.test/login/device";
+    expect(await start()).toMatchObject({ status: "refused" });
+    expect(await t.run(({ db }) => db.query("deviceSignIns").unique())).toBeNull();
+  });
 });
 
 describe("a job", () => {

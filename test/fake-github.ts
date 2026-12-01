@@ -8,6 +8,9 @@ export const CODE = "one-time-code";
 export const VERIFIER = "v".repeat(43);
 export const REDIRECT = "http://127.0.0.1:50000/callback";
 const CLIENT_ID = "178c6fc778ccc68e1d6a";
+const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+export const DEVICE_CODE = "d".repeat(40);
+export const USER_CODE = "ABCD-2345";
 const UPGRADE = { message: "Upgrade to GitHub Pro or make this repository public to enable this feature.", status: "403" };
 
 export interface FakeRuleset {
@@ -51,6 +54,9 @@ export class FakeGitHub {
   refreshTokens = new Set<string>();
   ended: Array<string> = [];
   userBroken = false;
+  deviceResult: "authorization_pending" | "slow_down" | "access_denied" | "expired_token" | "approved" = "authorization_pending";
+  deviceVerificationUrl = "https://github.com/login/device";
+  private deviceCodeIssued = false;
   rulesetRefusal: { readonly status: number; readonly message: string } | null = null;
   rulesetIgnored = false;
   archiveLocation: ((owner: string, name: string, ref: string) => string) | null = null;
@@ -105,6 +111,12 @@ export class FakeGitHub {
     const authorization = request.headers.get("authorization");
     this.seen.push({ method: request.method, path: url.pathname, authorization, body });
     if (request.method === "POST" && url.pathname === "/login/oauth/access_token") return this.oauth(new URLSearchParams(body));
+    if (request.method === "POST" && url.pathname === "/login/device/code") {
+      const form = new URLSearchParams(body);
+      if (form.get("client_id") !== CLIENT_ID || form.has("client_secret")) return Response.json({ error: "incorrect_client_credentials" }, { status: 400 });
+      this.deviceCodeIssued = true;
+      return Response.json({ device_code: DEVICE_CODE, user_code: USER_CODE, verification_uri: this.deviceVerificationUrl, expires_in: 900, interval: 5 });
+    }
     const parts = url.pathname.slice(1).split("/").map(decodeURIComponent);
     if (request.method === "DELETE" && parts[0] === "applications") {
       if (authorization === null || !authorization.startsWith("Basic ") || parts[1] !== CLIENT_ID || parts[2] !== "token") return Response.json({ message: "Not Found" }, { status: 404 });
@@ -118,7 +130,14 @@ export class FakeGitHub {
   }
 
   private oauth(form: URLSearchParams): Response {
-    if (form.get("client_id") !== CLIENT_ID || form.get("client_secret") === null) return Response.json({ error: "incorrect_client_credentials" });
+    if (form.get("client_id") !== CLIENT_ID) return Response.json({ error: "incorrect_client_credentials" });
+    if (form.get("grant_type") === DEVICE_GRANT) {
+      if (form.has("client_secret") || !this.deviceCodeIssued || form.get("device_code") !== DEVICE_CODE) return Response.json({ error: "incorrect_device_code" });
+      if (this.deviceResult !== "approved") return Response.json({ error: this.deviceResult });
+      this.deviceCodeIssued = false;
+      return this.issue();
+    }
+    if (form.get("client_secret") === null) return Response.json({ error: "incorrect_client_credentials" });
     if (form.get("grant_type") === "refresh_token") {
       // Single use, as GitHub's are: the token a refresh token came with stops working with it.
       const used = form.get("refresh_token") ?? "";
