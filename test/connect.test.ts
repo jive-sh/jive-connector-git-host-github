@@ -36,7 +36,10 @@ const answered = (opened: URL, parameters: Readonly<Record<string, string>>) => 
 
 describe("the GitHub sign-in page", () => {
   test("declares the extension redirect flow and the app device flow", () => {
-    expect(githubIdentity).toEqual({ system: "github", name: "GitHub", connectHosts: [...connect.hosts, "app"] });
+    expect(githubIdentity).toEqual({
+      system: "github", name: "GitHub", connectHosts: [...connect.hosts, "app"],
+      connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+    });
   });
 
   test("asks for repo and read:org and an expiring token, as the GitHub CLI, with PKCE, state and the account picker", async () => {

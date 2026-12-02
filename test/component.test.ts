@@ -67,6 +67,10 @@ describe("GitHub device authorization", () => {
     expect(await start("org2")).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId, "different-owner")).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId, "owner", uses.slice(1))).toMatchObject({ status: "refused" });
+    const present = (organization: string) => t.query(makeFunctionReference<"query">("deviceSignIn:present"), { owner: "owner", organization, requestId: begun.requestId });
+    expect(await present("org")).toMatchObject({ status: "started", userCode: USER_CODE });
+    expect(await present("org2")).toBeNull();
+    expect(await run("deviceSignIn:poll", { owner: "owner", organization: "org2", requestId: begun.requestId, uses })).toMatchObject({ status: "refused" });
     expect(await poll(begun.requestId)).toMatchObject({ status: "pending" });
     expect(github.requests("POST")).toEqual(["/login/device/code"]);
     expect(new URLSearchParams(github.seen[0]?.body).get("scope")).toBe("repo read:org offline_access");
@@ -82,12 +86,12 @@ describe("GitHub device authorization", () => {
     await permitPoll();
     github.deviceResult = "approved";
     const concurrent = await Promise.all([poll(begun.requestId), poll(begun.requestId)]);
-    expect(concurrent).toContainEqual({ status: "connected", account: "Person" });
+    expect(concurrent).toContainEqual(expect.objectContaining({ status: "connected", account: "Person", connectionId: expect.any(String) }));
     expect(concurrent.every(({ status }) => status === "connected" || status === "pending")).toBe(true);
-    expect(await poll(begun.requestId)).toEqual({ status: "connected", account: "Person" });
+    expect(await poll(begun.requestId)).toEqual(expect.objectContaining({ status: "connected", account: "Person", connectionId: expect.any(String) }));
     const recorded = await t.run(async ({ db }) => ({ request: await db.query("deviceSignIns").unique(), uses: await db.query("connectionUses").collect() }));
     expect(recorded.uses.map(({ organization }) => organization).sort()).toEqual(["org", "org2"]);
-    expect(recorded.request?.state).toEqual({ status: "finished", result: { status: "connected", account: "Person" } });
+    expect(recorded.request?.state).toEqual({ status: "finished", result: { status: "connected", account: "Person", connectionId: expect.any(String) } });
     expect(github.requests("POST").filter((path) => path === "/login/oauth/access_token")).toHaveLength(3);
     expect(github.ended).toEqual(["issued-token-1"]);
   });
