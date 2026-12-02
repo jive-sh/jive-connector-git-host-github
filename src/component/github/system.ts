@@ -1,4 +1,5 @@
 import { Effect, Layer, pipe } from "effect";
+import { githubIdentity } from "../../identity";
 import { GitHubFailure } from "./failure";
 import { gitHubHttpLayer, type GitHubAddresses } from "./http/impl";
 import type { GitHubHttp, GitHubToken } from "./http/interface";
@@ -21,7 +22,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         ? run(() => step(input))
         : Effect.fail(new GitHubFailure({ message: PIN_UNSUPPORTED }));
   return {
-    system: "github",
+    system: githubIdentity.system,
     refusals: signIn.deviceRefusals,
     startDevice: () => run(signIn.startDevice),
     exchange: (input: { readonly blob: string }) => run(() => signIn.exchange(input)),

@@ -27,6 +27,8 @@ arguments and answers are declared. What checks grants and seals the token is
 
 ## Install it
 
+Import `githubIdentity` from the package root for the system, display name, and available connect hosts. The browser extension uses the OAuth redirect. The app uses device authorization.
+
 ```ts
 // convex/convex.config.ts
 import { defineApp } from "convex/server";

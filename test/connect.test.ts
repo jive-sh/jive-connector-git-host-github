@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { Effect, Result } from "effect";
 import type { ConnectFailed, ConnectHost, ConnectPage } from "jive-abstract-connector";
+import { githubIdentity } from "../src/client/index";
 import connect from "../src/connect/index";
 
 const VERIFIER = "verifier-".padEnd(43, "x");
@@ -34,6 +35,10 @@ const run = async (value: ConnectHost) => {
 const answered = (opened: URL, parameters: Readonly<Record<string, string>>) => `${opened.searchParams.get("redirect_uri")}?${new URLSearchParams(parameters)}`;
 
 describe("the GitHub sign-in page", () => {
+  test("declares the extension redirect flow and the app device flow", () => {
+    expect(githubIdentity).toEqual({ system: "github", name: "GitHub", connectHosts: [...connect.hosts, "app"] });
+  });
+
   test("asks for repo and read:org and an expiring token, as the GitHub CLI, with PKCE, state and the account picker", async () => {
     const { value, opened } = host((page) => answered(page, { code: "c", state: "state-value" }));
     await run(value);
