@@ -10,4 +10,5 @@ export const github = gitHubSystem(() => ({ api: process.env["GITHUB_API_URL"] ?
 export const connector: ReturnType<typeof defineConnector<readonly [typeof gitHost], GitHubToken>> = defineConnector({
   providers: [gitHost],
   system: github,
+  requireAccountActivation: () => process.env["REQUIRE_ACCOUNT_ACTIVATION"] === "true",
 });

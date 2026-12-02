@@ -24,6 +24,20 @@ import type { FunctionReference } from "convex/server";
 export type ComponentApi<Name extends string | undefined = string | undefined> =
   {
     connection: {
+      activateAdditionalAccounts: FunctionReference<
+        "mutation",
+        "internal",
+        { organization: string },
+        null,
+        Name
+      >;
+      additionalAccountsActive: FunctionReference<
+        "query",
+        "internal",
+        { organization: string },
+        boolean,
+        Name
+      >;
       allow: FunctionReference<
         "mutation",
         "internal",
@@ -127,7 +141,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "query",
         "internal",
         { organization: string },
-        { connection: string; status: "connected" } | { status: "missing" },
+        | { connection: string; status: "connected" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
         Name
       >;
       status: FunctionReference<

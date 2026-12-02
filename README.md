@@ -42,6 +42,11 @@ export default app;
 
 `CONNECTION_KEY` is `<version>:<base64 of 32 random bytes>`. Without a usable one nothing connects.
 
+An app can set the component environment variable `REQUIRE_ACCOUNT_ACTIVATION` to `"true"` to stage a migration
+from one account per organization. A same-account reconnect keeps its connection ID. Before enabling additional
+accounts with `connection.activateAdditionalAccounts`, pin existing bindings to their connection IDs. Use
+`connection.forOrganization` to list connections and pass a selected connection ID to resource calls.
+
 ## What a connection can do
 
 The sign-in asks GitHub for two scopes, `repo` and `read:org`, and a token that comes back with any others, or fewer,
