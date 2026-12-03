@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "effect": "4.1.7",
-    "jive-abstract-connector": "0.8.1",
+    "jive-abstract-connector": "0.8.3",
     "jive-abstract-connector-git-host": "0.1.8"
   },
   "peerDependencies": {
