@@ -21,3 +21,20 @@ test("dispatches the pinned organization's caller and returns GitHub's run id", 
     github.stop();
   }
 });
+
+test("checks actual write access on the pinned repository without writing", async () => {
+  const github = new FakeGitHub();
+  try {
+    github.add({ owner: "acme", name: "site" });
+    const probe = gitHubSystem(() => ({ api: github.address, web: github.address })).resources.repository.sourceWriteAccess;
+    const input = { id: "acme/site", token: { accessToken: "good-token", refreshToken: null },
+      immutableIds: ["1000"], repositoryImmutableId: "1000", ownerImmutableId: "84" };
+    expect(await Effect.runPromise(probe(input))).toEqual({ writable: true });
+    expect(await Effect.runPromise(probe({ ...input, ownerImmutableId: "85" }))).toEqual({ writable: false });
+    github.sourceWritable = false;
+    expect(await Effect.runPromise(probe(input))).toEqual({ writable: false });
+    expect(github.requests("POST")).toEqual([]);
+  } finally {
+    github.stop();
+  }
+});

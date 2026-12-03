@@ -77,6 +77,8 @@ export class FakeGitHub {
     this.server.stop(true);
   }
 
+  sourceWritable = true;
+
   add(repository: Partial<FakeRepository> & { readonly owner: string; readonly name: string }): FakeRepository {
     const added: FakeRepository = { id: 1000 + this.repositories.length, visibility: "public", default_branch: "main", rulesets: [], classic: null, ...repository };
     this.repositories.push(added);
@@ -102,7 +104,7 @@ export class FakeGitHub {
   private json(repository: FakeRepository): Record<string, unknown> {
     return {
       id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: repository.visibility !== "public", visibility: repository.visibility,
-      node_id: "repo-" + repository.id, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false,
+      node_id: "repo-" + repository.id, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false, permissions: { push: this.sourceWritable },
     };
   }
 

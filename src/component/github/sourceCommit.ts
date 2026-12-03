@@ -11,6 +11,13 @@ const repository = Schema.fromJsonString(Schema.Struct({
   owner: Schema.Struct({ id: Schema.Number }),
   default_branch: Schema.String,
 }));
+const repositoryAccess = Schema.fromJsonString(Schema.Struct({
+  id: Schema.Number,
+  full_name: Schema.String,
+  owner: Schema.Struct({ id: Schema.Number }),
+  archived: Schema.Boolean,
+  permissions: Schema.optionalKey(Schema.Struct({ push: Schema.Boolean })),
+}));
 const branch = Schema.fromJsonString(Schema.Struct({
   data: Schema.Struct({ node: Schema.NullOr(Schema.Struct({
     id: Schema.String,
@@ -84,6 +91,23 @@ function validFiles(files: ReadonlyArray<FileAddition>): boolean {
 
 const restHead = Schema.fromJsonString(Schema.Struct({ object: Schema.Struct({ sha: Schema.String }) }));
 const dispatchedRun = Schema.fromJsonString(Schema.Struct({ workflow_run_id: Schema.Number }));
+
+/** Reads repository access with the same credential that would write the commit. */
+export function* sourceWriteAccess(input: Pick<SourceCommit, "token" | "id" | "immutableIds" | "repositoryImmutableId" | "ownerImmutableId">): Effect.fn.Return<{
+  readonly writable: boolean;
+}, GitHubFailure, GitHubHttp> {
+  const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId } = input;
+  const named = parseRepositoryId(id);
+  if (Option.isNone(named) || !providerId.test(repositoryImmutableId) || !providerId.test(ownerImmutableId) ||
+      !immutableIds?.includes(repositoryImmutableId)) return { writable: false };
+  const http = yield* GitHubHttp;
+  const answer = yield* http.api({ token, method: "GET", path: ["repos", named.value.owner, named.value.name] });
+  if (isMissing(answer) || answer.status === 403) return { writable: false };
+  if (!succeeded(answer)) return yield* new GitHubFailure({ message: "GitHub did not answer the repository access check" });
+  const found = yield* decoded({ schema: repositoryAccess, answer, doing: "checking repository access" });
+  return { writable: String(found.id) === repositoryImmutableId && String(found.owner.id) === ownerImmutableId &&
+    found.full_name.toLowerCase() === id && !found.archived && found.permissions?.push === true };
+}
 
 /** Dispatches only the standard caller in the pinned repository. The callback must use the returned run ID. */
 export function* dispatchLockPreparation(input: Omit<SourceCommit, "title" | "files"> & {
