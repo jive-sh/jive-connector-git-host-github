@@ -220,6 +220,11 @@ export class FakeGitHub {
       }
       return Response.json(this.json(this.add({ owner: login, name: body.name, visibility: body.visibility, default_branch: this.organizationDefaultBranch })), { status: 201 });
     }
+    if (parts[0] === "repositories") {
+      const repository = this.repositories.find(({ id }) => String(id) === parts[1]);
+      if (repository === undefined) return notFound();
+      return this.repository(method, repository, parts.slice(2), body);
+    }
     if (parts[0] !== "repos") return notFound();
     const moved = this.renamed.get(`${parts[1]}/${parts[2]}`);
     if (moved !== undefined) return new Response(null, { status: 301, headers: { location: `${this.address}/repositories/7` } });
@@ -233,6 +238,10 @@ export class FakeGitHub {
     if (rest.length === 0) {
       if (method === "PATCH") Object.assign(repository, body);
       return Response.json(this.json(repository));
+    }
+    if (rest[0] === "commits") {
+      return rest[1] === this.sourceHead ? Response.json({ sha: this.sourceHead })
+        : Response.json({ message: "Not Found" }, { status: 404 });
     }
     if (rest[0] === "tarball") {
       const location = this.archiveLocation ?? ((owner, name, ref) => `https://codeload.github.com/${owner}/${name}/legacy.tar.gz/${ref}?token=ARCHIVE`);

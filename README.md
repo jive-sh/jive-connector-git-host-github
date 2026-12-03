@@ -56,7 +56,7 @@ is ended instead of kept.
 | --- | --- | --- |
 | `repositories.create` | Creates the repository, names its default branch, and protects that branch | `provision` |
 | `repositories.get`, `list` | Reads it, and whether its default branch is protected | `read` |
-| `repositories.archiveLink` | Answers the address a ref's source downloads from, good for five minutes when the repository is private | `read` |
+| `repositories.archiveLink` | Answers the address a ref's source downloads from, good for five minutes when the repository is private. For an immutable read grant, pass `pin: { repositoryImmutableId, ownerImmutableId }` and a full commit SHA in `ref`. | `read` |
 | `repositories.commitSource` | Appends one commit of whole files to the default branch, only while that branch's head is still `expectedHead` (`conflict` otherwise) and only for the repository and owner GitHub ids the grant pins | `write-source`, pinned |
 | `repositories.update` | Renames it, changes its visibility, protects its default branch | `administer` |
 | `repositories.remove` | Nothing: answers `personNeeded` with its settings page. Deleting needs a scope no connection asks for | `administer` |

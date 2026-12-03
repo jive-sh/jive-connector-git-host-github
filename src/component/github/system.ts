@@ -46,7 +46,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         list: byName(repositories.list),
         update: byName(repositories.update),
         remove: byName(repositories.remove),
-        archiveLink: byName(repositories.archiveLink),
+        archiveLink: (input: Parameters<typeof repositories.archiveLink>[0]) => run(() => repositories.archiveLink(input)),
         dispatchLockPreparation: (input: Parameters<typeof dispatchLockPreparation>[0]) => run(() => dispatchLockPreparation(input)),
         commitSource: (input: SourceCommit) => run(() => commitSource(input)),
       },

@@ -248,7 +248,7 @@ describe("a job", () => {
 describe("immutable ID grants", () => {
   const link = () => run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref: "main" });
 
-  test("refuses a pinned archive or update even when the repository ID matches", async () => {
+  test("requires explicit archive pins and still refuses pinned updates", async () => {
     const { id } = github.add({ owner: "acme", name: "site" });
     await allow([
       { instance: "acme/site", permission: "read", immutableId: String(id) },
@@ -261,6 +261,59 @@ describe("immutable ID grants", () => {
       expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("immutable ID grant") });
     }
     expect(github.seen).toEqual([]);
+  });
+
+  const pinnedLink = (ref = SOURCE_HEAD, pin = { repositoryImmutableId: "1000", ownerImmutableId: "84" }) =>
+    run("repositories:archiveLink", { connection, caller: JOB, id: "acme/site", ref, pin });
+  const grantRead = (immutableId: string) => allow([{ instance: "acme/site", permission: "read", immutableId }]);
+
+  test("issues only a five-minute private archive for the verified pin and commit", async () => {
+    github.add({ owner: "acme", name: "site", visibility: "private" });
+    await grantRead("1000");
+    const before = Date.now();
+    const answer = await pinnedLink();
+    expect(answer).toEqual({
+      status: "issued", url: `https://codeload.github.com/acme/site/legacy.tar.gz/${SOURCE_HEAD}?token=ARCHIVE`,
+      expiresAt: expect.any(Number),
+    });
+    expect(answer.expiresAt).toBeGreaterThanOrEqual(before + 300_000);
+    expect(answer.expiresAt).toBeLessThanOrEqual(Date.now() + 300_000);
+    expect(github.requests("GET")).toEqual(["/repositories/1000", `/repositories/1000/commits/${SOURCE_HEAD}`, `/repositories/1000/tarball/${SOURCE_HEAD}`]);
+  });
+
+  test("a wrong repository pin, renamed repository or changed owner sends no archive request", async () => {
+    github.add({ owner: "acme", name: "other" });
+    const target = github.add({ owner: "acme", name: "site" });
+    await grantRead("1000");
+    expect(await pinnedLink(SOURCE_HEAD, { repositoryImmutableId: "1001", ownerImmutableId: "84" })).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+    expect(await pinnedLink()).toEqual({ status: "missing" });
+    await grantRead(String(target.id));
+    expect(await pinnedLink(SOURCE_HEAD, { repositoryImmutableId: String(target.id), ownerImmutableId: "85" })).toEqual({ status: "missing" });
+    expect(github.requests("GET")).toEqual(["/repositories/1000", "/repositories/1001"]);
+  });
+
+  test("a branch, absent commit or redirect for a different commit never issues a pinned archive", async () => {
+    github.add({ owner: "acme", name: "site", visibility: "private" });
+    await grantRead("1000");
+    expect(await pinnedLink("main")).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+    expect(await pinnedLink(SOURCE_COMMIT)).toEqual({ status: "missing" });
+    expect(github.requests("GET")).toEqual(["/repositories/1000", `/repositories/1000/commits/${SOURCE_COMMIT}`]);
+    github.archiveLocation = () => `https://codeload.github.com/acme/site/legacy.tar.gz/${SOURCE_COMMIT}?token=ARCHIVE`;
+    expect(await pinnedLink()).toEqual({ status: "missing" });
+  });
+
+  test("a pinned private archive needs a download token and never returns the connector bearer", async () => {
+    github.add({ owner: "acme", name: "site", visibility: "private" });
+    await grantRead("1000");
+    const url = `https://codeload.github.com/acme/site/legacy.tar.gz/${SOURCE_HEAD}`;
+    github.archiveLocation = () => url;
+    expect(await pinnedLink()).toEqual({ status: "missing" });
+    github.archiveLocation = () => `${url}?token=issued%2Dtoken%2D1`;
+    const answer = await pinnedLink();
+    expect(answer).toMatchObject({ status: "refused" });
+    expect(JSON.stringify(answer)).not.toContain("issued-token");
   });
 
   test("an unpinned grant permits the name even alongside a stale pin", async () => {

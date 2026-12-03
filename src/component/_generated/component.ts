@@ -315,6 +315,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           caller: { holder: string; organization: string };
           connection: string;
           id: string;
+          pin?: { ownerImmutableId: string; repositoryImmutableId: string };
           ref: string;
         },
         | { expiresAt: number | null; status: "issued"; url: string }

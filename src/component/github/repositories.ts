@@ -223,11 +223,25 @@ export function* remove(named: NamedRepository): Effect.fn.Return<Missing | Pers
   return { status: "personNeeded", reason: `Jive's sign-in can't delete a repository: delete ${full_name} at the end of its settings page`, url: `${WEB}/${full_name}/settings` };
 }
 
+const ArchiveRepository = Schema.fromJsonString(Schema.Struct({
+  id: Schema.Number,
+  full_name: Schema.String,
+  owner: Schema.Struct({ id: Schema.Number }),
+  private: Schema.Boolean,
+}));
+const ArchiveCommit = Schema.fromJsonString(Schema.Struct({ sha: Schema.String }));
+const providerId = /^[1-9][0-9]{0,15}$/;
+const commitSha = /^[0-9a-f]{40}$/;
+
 /**
- * The address GitHub gives for one ref's source, for a private repository good for five minutes. GitHub's
- * redirect is read, never followed, and is answered only if it is an archive of exactly this repository.
+ * GitHub's archive redirect, never followed. Pinned reads address GitHub by immutable repository ID and return
+ * only the redirect for the verified commit in that repository.
  */
-export function* archiveLink({ token, id, ref }: NamedRepository & { readonly ref: string }): Effect.fn.Return<
+export function* archiveLink({ token, id, ref, pin, immutableIds }: NamedRepository & {
+  readonly ref: string;
+  readonly pin?: { readonly repositoryImmutableId: string; readonly ownerImmutableId: string };
+  readonly immutableIds: ReadonlyArray<string> | null;
+}): Effect.fn.Return<
   { readonly status: "issued"; readonly url: string; readonly expiresAt: number | null } | Missing,
   GitHubFailure,
   GitHubHttp
@@ -236,17 +250,51 @@ export function* archiveLink({ token, id, ref }: NamedRepository & { readonly re
   if (Option.isNone(maybeName)) return { status: "missing" };
   if (!isArchiveRef(ref)) return yield* new GitHubFailure({ message: "The ref must be a branch, tag or whole commit hash of the repository" });
   const { owner, name } = maybeName.value;
+  const named = repositoryId({ owner, name });
   const http = yield* GitHubHttp;
+  let path = ["repos", owner, name];
+  let privateArchive = false;
+  if (pin === undefined) {
+    if (immutableIds !== null) return yield* new GitHubFailure({ message: "An immutable ID grant requires a repository and owner pin" });
+  } else {
+    if (!providerId.test(pin.repositoryImmutableId) || !providerId.test(pin.ownerImmutableId) ||
+        !immutableIds?.includes(pin.repositoryImmutableId)) {
+      return yield* new GitHubFailure({ message: "The archive pin requires an immutable ID grant on this repository" });
+    }
+    if (!commitSha.test(ref)) return yield* new GitHubFailure({ message: "A pinned archive requires a full commit SHA" });
+    path = ["repositories", pin.repositoryImmutableId];
+    const found = yield* http.api({ token, method: "GET", path });
+    if (isMissing(found)) return { status: "missing" };
+    if (!succeeded(found)) return yield* unexpected({ answer: found, doing: "verifying the pinned archive repository" });
+    const repository = yield* decoded({ schema: ArchiveRepository, answer: found, doing: "verifying the pinned archive repository" });
+    if (String(repository.id) !== pin.repositoryImmutableId || String(repository.owner.id) !== pin.ownerImmutableId ||
+        repository.full_name.toLowerCase() !== named) return { status: "missing" };
+    privateArchive = repository.private;
+    const resolved = yield* http.api({ token, method: "GET", path: [...path, "commits", ref] });
+    if (isMissing(resolved) || resolved.status === 422) return { status: "missing" };
+    if (!succeeded(resolved)) return yield* unexpected({ answer: resolved, doing: "verifying the pinned archive commit" });
+    const { sha } = yield* decoded({ schema: ArchiveCommit, answer: resolved, doing: "verifying the pinned archive commit" });
+    if (sha !== ref) return { status: "missing" };
+  }
+
   const askedAt = Date.now();
-  const answer = yield* http.api({ token, method: "GET", path: ["repos", owner, name, "tarball", ref] });
+  const answer = yield* http.api({ token, method: "GET", path: [...path, "tarball", ref] });
   if (answer.status === 404) return { status: "missing" };
   if (answer.status !== 302 || answer.location === null || !URL.canParse(answer.location)) {
     return isMissing(answer) ? { status: "missing" } : yield* unexpected({ answer, doing: "asking for the archive" });
   }
   const url = new URL(answer.location);
-  const archiveOf = `/${repositoryId({ owner, name })}/legacy.tar.gz/`;
-  // A renamed repository's old name answers with the address of the one it became, which no grant here names.
-  if (url.protocol !== "https:" || url.host !== ARCHIVE_HOST || !url.pathname.toLowerCase().startsWith(archiveOf)) return { status: "missing" };
-  // A public repository's link carries no token, and doesn't end.
-  return { status: "issued", url: url.href, expiresAt: url.searchParams.has("token") ? askedAt + ARCHIVE_LINK_MS : null };
+  const archiveOf = `/${named}/legacy.tar.gz/`;
+  const archivePath = url.pathname.toLowerCase();
+  if (url.protocol !== "https:" || url.host !== ARCHIVE_HOST || url.username || url.password || url.hash ||
+      !archivePath.startsWith(archiveOf)) return { status: "missing" };
+  const ephemeral = url.searchParams.has("token");
+  if (pin !== undefined && (archivePath !== archiveOf + ref ||
+      (privateArchive && !url.searchParams.get("token")))) return { status: "missing" };
+  // Keep the API bearer and refresh token out of even a valid codeload redirect.
+  const decodedUrl = decodeURIComponent(url.href);
+  if ([token.accessToken, token.refreshToken].some((secret) => secret && decodedUrl.includes(secret))) {
+    return yield* new GitHubFailure({ message: "GitHub returned an unsafe archive redirect" });
+  }
+  return { status: "issued", url: url.href, expiresAt: ephemeral ? askedAt + ARCHIVE_LINK_MS : null };
 }
