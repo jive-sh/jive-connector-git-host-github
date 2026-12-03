@@ -132,6 +132,15 @@ export class FakeGitHub {
     }
     if (authorization === null || !this.tokens.has(authorization.replace(/^Bearer /, ""))) return Response.json({ message: "Bad credentials", status: "401" }, { status: 401 });
     if (request.method === "POST" && url.pathname === "/graphql") return this.source(JSON.parse(body));
+    if (parts[0] === "repos" && parts[1] && parts[2] && this.find(parts[1], parts[2])) {
+      if (request.method === "GET" && parts.slice(3).join("/") === "git/ref/heads/main") {
+        return Response.json({ object: { sha: this.sourceHead } });
+      }
+      if (request.method === "POST" && parts.slice(3).join("/") === "actions/workflows/pipeline.yml/dispatches") {
+        const args = JSON.parse(body);
+        return args.return_run_details === true ? Response.json({ workflow_run_id: 321 }) : new Response(null, { status: 204 });
+      }
+    }
     return this.api(request.method, parts, body === "" ? {} : JSON.parse(body), url.searchParams);
   }
 

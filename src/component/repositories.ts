@@ -1,3 +1,3 @@
 import { connector } from "./connector";
 
-export const { create, get, list, update, remove, archiveLink, commitSource } = connector.resourceType("repository");
+export const { create, get, list, update, remove, archiveLink, dispatchLockPreparation, commitSource } = connector.resourceType("repository");

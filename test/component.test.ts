@@ -164,6 +164,19 @@ describe("a job", () => {
     expect(github.sourceHead).toBe(SOURCE_HEAD);
   });
 
+  test("dispatches lock preparation only with this organization's pinned write grant", async () => {
+    github.add({ owner: "acme", name: "site" });
+    const dispatch = () => run("repositories:dispatchLockPreparation", {
+      connection, caller: JOB, id: "acme/site", repositoryImmutableId: "1000", ownerImmutableId: "84",
+      branch: "main", expectedHead: SOURCE_HEAD, package: "jive-agentic-workflow-skill-refinement", version: "0.1.2",
+    });
+    await allow([{ instance: "acme/site", permission: "read", immutableId: "1000" }]);
+    expect(await dispatch()).toMatchObject({ status: "refused" });
+    expect(github.seen).toEqual([]);
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    expect(await dispatch()).toEqual({ status: "dispatched", runId: "321" });
+  });
+
   test("invalid additions are refused without sending source to GitHub", async () => {
     github.add({ owner: "acme", name: "site" });
     await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);

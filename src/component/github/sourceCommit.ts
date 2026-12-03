@@ -82,6 +82,49 @@ function validFiles(files: ReadonlyArray<FileAddition>): boolean {
   return true;
 }
 
+const restHead = Schema.fromJsonString(Schema.Struct({ object: Schema.Struct({ sha: Schema.String }) }));
+const dispatchedRun = Schema.fromJsonString(Schema.Struct({ workflow_run_id: Schema.Number }));
+
+/** Dispatches only the standard caller in the pinned repository. The callback must use the returned run ID. */
+export function* dispatchLockPreparation(input: Omit<SourceCommit, "title" | "files"> & {
+  readonly package: string;
+  readonly version: string;
+}): Effect.fn.Return<{ readonly status: "dispatched"; readonly runId: string } |
+  { readonly status: "conflict" } | { readonly status: "missing" }, GitHubFailure, GitHubHttp> {
+  const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, branch } = input;
+  const named = parseRepositoryId(id);
+  if (Option.isNone(named) || !providerId.test(repositoryImmutableId) || !providerId.test(ownerImmutableId) ||
+      !immutableIds?.includes(repositoryImmutableId) || !oid.test(expectedHead) || branch !== "main" ||
+      !/^jive-(?:connector|agentic-workflow)-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.package) || input.package.length > 214 ||
+      !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$/.test(input.version) || input.version.length > 128) {
+    return yield* new GitHubFailure({ message: "Invalid pinned lock preparation dispatch" });
+  }
+  const http = yield* GitHubHttp;
+  const path = ["repos", named.value.owner, named.value.name];
+  const found = yield* http.api({ token, method: "GET", path });
+  if (isMissing(found)) return { status: "missing" };
+  if (!succeeded(found)) return yield* new GitHubFailure({ message: "GitHub refused to read the repository for lock preparation" });
+  const entry = yield* decoded({ schema: repository, answer: found, doing: "reading the preparation repository" });
+  if (String(entry.id) !== repositoryImmutableId || String(entry.owner.id) !== ownerImmutableId ||
+      entry.full_name.toLowerCase() !== id) return { status: "missing" };
+  if (entry.default_branch !== branch) return { status: "conflict" };
+  const head = yield* http.api({ token, method: "GET", path: [...path, "git", "ref", "heads", branch] });
+  if (isMissing(head)) return { status: "missing" };
+  if (!succeeded(head)) return yield* new GitHubFailure({ message: "GitHub refused to read the preparation branch" });
+  const tip = yield* decoded({ schema: restHead, answer: head, doing: "reading the preparation branch" });
+  if (tip.object.sha !== expectedHead) return { status: "conflict" };
+  const sent = yield* http.api({
+    token, method: "POST", path: [...path, "actions", "workflows", "pipeline.yml", "dispatches"],
+    body: { ref: branch, return_run_details: true, inputs: {
+      package: input.package, version: input.version, expected_head: expectedHead,
+    } },
+  });
+  if (sent.status !== 200) return yield* new GitHubFailure({ message: "GitHub returned no bindable workflow run" });
+  const { workflow_run_id: runId } = yield* decoded({ schema: dispatchedRun, answer: sent, doing: "reading the dispatched workflow run" });
+  if (!Number.isSafeInteger(runId) || runId < 1) return yield* new GitHubFailure({ message: "GitHub returned no valid workflow run ID" });
+  return { status: "dispatched", runId: String(runId) };
+}
+
 /** Authorizes the numeric repository ID, then appends through that repository's GitHub Ref ID and exact old head. */
 export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, GitHubFailure, GitHubHttp> {
   const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, title, files } = input;

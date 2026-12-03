@@ -373,6 +373,26 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      dispatchLockPreparation: FunctionReference<
+        "action",
+        "internal",
+        {
+          branch: string;
+          caller: { holder: string; organization: string };
+          connection: string;
+          expectedHead: string;
+          id: string;
+          ownerImmutableId: string;
+          package: string;
+          repositoryImmutableId: string;
+          version: string;
+        },
+        | { runId: string; status: "dispatched" }
+        | { status: "conflict" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       get: FunctionReference<
         "action",
         "internal",
