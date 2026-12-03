@@ -322,6 +322,26 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      commitSource: FunctionReference<
+        "action",
+        "internal",
+        {
+          branch: string;
+          caller: { holder: string; organization: string };
+          connection: string;
+          expectedHead: string;
+          files: Array<{ contents: string; path: string }>;
+          id: string;
+          ownerImmutableId: string;
+          repositoryImmutableId: string;
+          title: string;
+        },
+        | { commit: string; status: "committed" }
+        | { status: "conflict" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       create: FunctionReference<
         "action",
         "internal",

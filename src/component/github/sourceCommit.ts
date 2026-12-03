@@ -1,0 +1,139 @@
+import { Option, Schema, type Effect } from "effect";
+import { decoded, isMissing, succeeded } from "./answers";
+import { GitHubFailure } from "./failure";
+import { GitHubHttp, type GitHubToken } from "./http/interface";
+import { parseRepositoryId } from "./names";
+
+const repository = Schema.fromJsonString(Schema.Struct({
+  id: Schema.Number,
+  node_id: Schema.String,
+  full_name: Schema.String,
+  owner: Schema.Struct({ id: Schema.Number }),
+  default_branch: Schema.String,
+}));
+const branch = Schema.fromJsonString(Schema.Struct({
+  data: Schema.Struct({ node: Schema.NullOr(Schema.Struct({
+    id: Schema.String,
+    ref: Schema.NullOr(Schema.Struct({
+      id: Schema.String,
+      name: Schema.String,
+      prefix: Schema.String,
+      target: Schema.Struct({ oid: Schema.String }),
+    })),
+  })) }),
+}));
+const commit = Schema.fromJsonString(Schema.Struct({
+  data: Schema.optionalKey(Schema.NullOr(Schema.Struct({
+    createCommitOnBranch: Schema.NullOr(Schema.Struct({ commit: Schema.Struct({ oid: Schema.String }) })),
+  }))),
+  errors: Schema.optionalKey(Schema.Array(Schema.Struct({
+    type: Schema.optionalKey(Schema.String),
+    path: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  }))),
+}));
+
+const findBranch = `query JiveSourceBranch($repository: ID!, $branch: String!) {
+  node(id: $repository) {
+    ... on Repository {
+      id
+      ref(qualifiedName: $branch) { id name prefix target { oid } }
+    }
+  }
+}`;
+const makeCommit = `mutation JiveSourceCommit($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) { commit { oid } }
+}`;
+const oid = /^[0-9a-f]{40}$/;
+const providerId = /^[1-9][0-9]{0,15}$/;
+const validBase64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+interface FileAddition {
+  readonly path: string;
+  /** RFC 4648 base64 of the complete file contents. */
+  readonly contents: string;
+}
+
+export interface SourceCommit {
+  readonly id: string;
+  readonly token: GitHubToken;
+  readonly immutableIds: ReadonlyArray<string> | null;
+  readonly repositoryImmutableId: string;
+  readonly ownerImmutableId: string;
+  readonly branch: string;
+  readonly expectedHead: string;
+  readonly title: string;
+  readonly files: ReadonlyArray<FileAddition>;
+}
+
+type Answer = { readonly status: "committed"; readonly commit: string } |
+  { readonly status: "conflict" } | { readonly status: "missing" };
+
+function validFiles(files: ReadonlyArray<FileAddition>): boolean {
+  if (files.length === 0 || files.length > 32) return false;
+  const paths = new Set<string>();
+  let remaining = 1_000_000;
+  for (const { path, contents } of files) {
+    if (path.length > 512 || !/^[^\\\x00-\x1f\x7f]+$/.test(path) || paths.has(path) ||
+        path.split("/").some((part) => part === "" || part === "." || part === ".." || part.toLowerCase() === ".git")) return false;
+    remaining -= contents.length;
+    if (remaining < 0 || !validBase64.test(contents)) return false;
+    paths.add(path);
+  }
+  return true;
+}
+
+/** Authorizes the numeric repository ID, then appends through that repository's GitHub Ref ID and exact old head. */
+export function* commitSource(input: SourceCommit): Effect.fn.Return<Answer, GitHubFailure, GitHubHttp> {
+  const { token, id, immutableIds, repositoryImmutableId, ownerImmutableId, expectedHead, title, files } = input;
+  const named = parseRepositoryId(id);
+  if (Option.isNone(named) || !providerId.test(repositoryImmutableId) || !providerId.test(ownerImmutableId) ||
+      !immutableIds?.includes(repositoryImmutableId)) {
+    return yield* new GitHubFailure({ message: "Writing source requires a grant pinned to this GitHub repository" });
+  }
+  const branchName = input.branch;
+  if (!oid.test(expectedHead) || !/^[A-Za-z0-9._/-]{1,255}$/.test(branchName) ||
+      title.trim() === "" || title.length > 200 || /[\x00-\x1f\x7f]/.test(title) || !validFiles(files)) {
+    return yield* new GitHubFailure({ message: "The source commit's branch, expected head, title or files are invalid" });
+  }
+
+  const { owner, name } = named.value;
+  const http = yield* GitHubHttp;
+  const found = yield* http.api({ token, method: "GET", path: ["repos", owner, name] });
+  if (isMissing(found)) return { status: "missing" };
+  if (!succeeded(found)) return yield* new GitHubFailure({ message: "GitHub refused to read the repository for this commit" });
+  const entry = yield* decoded({ schema: repository, answer: found, doing: "reading the source repository" });
+  if (String(entry.id) !== repositoryImmutableId || String(entry.owner.id) !== ownerImmutableId ||
+      entry.full_name.toLowerCase() !== id) return { status: "missing" };
+  if (entry.default_branch !== branchName) return { status: "conflict" };
+
+  const resolved = yield* http.api({
+    token, method: "POST", path: ["graphql"],
+    body: { query: findBranch, variables: { repository: entry.node_id, branch: "refs/heads/" + branchName } },
+  });
+  if (!succeeded(resolved)) return yield* new GitHubFailure({ message: "GitHub refused to resolve the branch for this commit" });
+  const { data: { node } } = yield* decoded({ schema: branch, answer: resolved, doing: "resolving the source branch" });
+  if (!node?.ref || node.id !== entry.node_id || node.ref.name !== branchName || node.ref.prefix !== "refs/heads/") return { status: "missing" };
+  if (node.ref.target.oid !== expectedHead) return { status: "conflict" };
+
+  const written = yield* http.api({
+    token, method: "POST", path: ["graphql"],
+    body: { query: makeCommit, variables: { input: {
+      branch: { id: node.ref.id }, expectedHeadOid: expectedHead,
+      message: { headline: title }, fileChanges: { additions: files },
+    } } },
+  });
+  if (written.status === 409) return { status: "conflict" };
+  if (!succeeded(written)) return yield* new GitHubFailure({ message: "GitHub refused to append the prepared commit" });
+  const { data, errors } = yield* decoded({ schema: commit, answer: written, doing: "appending the source commit" });
+  if (errors?.length) {
+    // GitHub returns a null mutation result and STALE_DATA on the mutation field when its head check fails.
+    if (data?.createCommitOnBranch === null && errors.every(({ type, path }) =>
+      type === "STALE_DATA" && path?.length === 1 && path[0] === "createCommitOnBranch")) return { status: "conflict" };
+    return yield* new GitHubFailure({ message: "GitHub refused to append the prepared commit" });
+  }
+  const commitId = data?.createCommitOnBranch?.commit.oid;
+  if (commitId === undefined || !oid.test(commitId)) {
+    return yield* new GitHubFailure({ message: "GitHub returned no valid commit ID" });
+  }
+  return { status: "committed", commit: commitId };
+}

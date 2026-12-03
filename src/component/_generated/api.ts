@@ -21,6 +21,7 @@ import type * as github_pages from "../github/pages.js";
 import type * as github_protection from "../github/protection.js";
 import type * as github_repositories from "../github/repositories.js";
 import type * as github_signIn from "../github/signIn.js";
+import type * as github_sourceCommit from "../github/sourceCommit.js";
 import type * as github_system from "../github/system.js";
 import type * as organizations from "../organizations.js";
 import type * as repositories from "../repositories.js";
@@ -46,6 +47,7 @@ const fullApi: ApiFromModules<{
   "github/protection": typeof github_protection;
   "github/repositories": typeof github_repositories;
   "github/signIn": typeof github_signIn;
+  "github/sourceCommit": typeof github_sourceCommit;
   "github/system": typeof github_system;
   organizations: typeof organizations;
   repositories: typeof repositories;

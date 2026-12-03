@@ -6,6 +6,7 @@ import type { GitHubHttp, GitHubToken } from "./http/interface";
 import * as organizations from "./organizations";
 import * as repositories from "./repositories";
 import * as signIn from "./signIn";
+import { commitSource, type SourceCommit } from "./sourceCommit";
 
 const NO_NARROWER_CREDENTIAL = "GitHub makes no narrower credential from this sign-in; a job fetches source by repositories.archiveLink";
 const PIN_UNSUPPORTED = "This GitHub connector cannot perform resource operations using an immutable ID grant";
@@ -46,6 +47,7 @@ export const gitHubSystem = (addresses: () => GitHubAddresses) => {
         update: byName(repositories.update),
         remove: byName(repositories.remove),
         archiveLink: byName(repositories.archiveLink),
+        commitSource: (input: SourceCommit) => run(() => commitSource(input)),
       },
     },
   };

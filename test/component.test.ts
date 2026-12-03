@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import schema from "../src/component/schema";
-import { CODE, DEVICE_CODE, FakeGitHub, REDIRECT, USER_CODE, VERIFIER } from "./fake-github";
+import { CODE, DEVICE_CODE, FakeGitHub, REDIRECT, SOURCE_COMMIT, SOURCE_HEAD, USER_CODE, VERIFIER } from "./fake-github";
 
 /** The component's own functions on an in-memory Convex: the check in front of GitHub, and GitHub behind it. */
 
@@ -115,6 +115,64 @@ describe("GitHub device authorization", () => {
 });
 
 describe("a job", () => {
+  const files = [{ path: "package.json", contents: "e30K" }, { path: "bun.lock", contents: "e30K" }];
+  const sourceArgs = { id: "acme/site", repositoryImmutableId: "1000", ownerImmutableId: "84", branch: "main", expectedHead: SOURCE_HEAD, title: "Install a workflow", files };
+  const commitSource = (changes: Record<string, unknown> = {}) =>
+    run("repositories:commitSource", { connection, caller: JOB, ...sourceArgs, ...changes });
+
+  test("only the exact pinned write-source grant can append the prepared commit", async () => {
+    github.add({ owner: "acme", name: "site" });
+    for (const grant of [{ permission: "administer" }, { permission: "write-source" }, { permission: "write-source", immutableId: "1001" }]) {
+      await allow([{ instance: "acme/site", ...grant }]);
+      expect(await commitSource()).toMatchObject({ status: "refused" });
+      expect(github.seen).toEqual([]);
+    }
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    expect(await commitSource()).toEqual({ status: "committed", commit: SOURCE_COMMIT });
+    expect(github.requests("POST")).toEqual(["/graphql", "/graphql"]);
+    const write = JSON.parse(github.seen.at(-1)!.body);
+    expect(write.variables.input).toEqual({
+      branch: { id: "branch-1000" }, expectedHeadOid: SOURCE_HEAD, message: { headline: "Install a workflow" },
+      fileChanges: { additions: files },
+    });
+  });
+
+  test("a reused repository name or changed immutable owner stops before the branch request", async () => {
+    const replacement = github.add({ owner: "acme", name: "site", id: 1001 });
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    expect(await commitSource()).toEqual({ status: "missing" });
+    replacement.id = 1000;
+    expect(await commitSource({ ownerImmutableId: "85" })).toEqual({ status: "missing" });
+    expect(github.requests("POST")).toEqual([]);
+  });
+
+  test("a GraphQL stale-head error returns conflict and an unrelated mutation error stays refused", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    expect(await commitSource({ expectedHead: SOURCE_COMMIT })).toEqual({ status: "conflict" });
+    expect(github.requests("POST")).toEqual(["/graphql"]);
+    github.changeSourceHeadBeforeWrite = true;
+    expect(await commitSource()).toEqual({ status: "conflict" });
+    expect(github.requests("POST")).toEqual(["/graphql", "/graphql", "/graphql"]);
+    expect(github.sourceHead).toBe("c".repeat(40));
+
+    github.changeSourceHeadBeforeWrite = false;
+    github.sourceHead = SOURCE_HEAD;
+    github.sourceCommitForbidden = true;
+    expect(await commitSource()).toMatchObject({ status: "refused" });
+    expect(github.requests("POST")).toHaveLength(5);
+    expect(github.sourceHead).toBe(SOURCE_HEAD);
+  });
+
+  test("invalid additions are refused without sending source to GitHub", async () => {
+    github.add({ owner: "acme", name: "site" });
+    await allow([{ instance: "acme/site", permission: "write-source", immutableId: "1000" }]);
+    for (const invalid of [[files[0], files[0]], [{ ...files[0], path: "../package.json" }], [{ ...files[0], contents: "not-base64" }]]) {
+      expect(await commitSource({ files: invalid })).toMatchObject({ status: "refused" });
+    }
+    expect(github.seen).toEqual([]);
+  });
+
   test("with a read grant gets an archive link for that repository, and no other", async () => {
     github.add({ owner: "acme", name: "site" });
     github.add({ owner: "acme", name: "other" });

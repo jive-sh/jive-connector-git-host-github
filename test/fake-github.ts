@@ -11,6 +11,8 @@ const CLIENT_ID = "178c6fc778ccc68e1d6a";
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const DEVICE_CODE = "d".repeat(40);
 export const USER_CODE = "ABCD-2345";
+export const SOURCE_HEAD = "a".repeat(40);
+export const SOURCE_COMMIT = "b".repeat(40);
 const UPGRADE = { message: "Upgrade to GitHub Pro or make this repository public to enable this feature.", status: "403" };
 
 export interface FakeRuleset {
@@ -60,6 +62,9 @@ export class FakeGitHub {
   rulesetRefusal: { readonly status: number; readonly message: string } | null = null;
   rulesetIgnored = false;
   archiveLocation: ((owner: string, name: string, ref: string) => string) | null = null;
+  sourceHead = SOURCE_HEAD;
+  changeSourceHeadBeforeWrite = false;
+  sourceCommitForbidden = false;
   createRace = false;
   private next = 1;
   private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.answer(request) });
@@ -97,7 +102,7 @@ export class FakeGitHub {
   private json(repository: FakeRepository): Record<string, unknown> {
     return {
       id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: repository.visibility !== "public", visibility: repository.visibility,
-      owner: { login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false,
+      node_id: "repo-" + repository.id, owner: { id: 84, login: repository.owner, type: "Organization" }, default_branch: repository.default_branch, html_url: `https://github.com/${repository.owner}/${repository.name}`, archived: false,
     };
   }
 
@@ -126,7 +131,40 @@ export class FakeGitHub {
       return new Response(null, { status: 204 });
     }
     if (authorization === null || !this.tokens.has(authorization.replace(/^Bearer /, ""))) return Response.json({ message: "Bad credentials", status: "401" }, { status: 401 });
+    if (request.method === "POST" && url.pathname === "/graphql") return this.source(JSON.parse(body));
     return this.api(request.method, parts, body === "" ? {} : JSON.parse(body), url.searchParams);
+  }
+
+  private source(body: {
+    query: string;
+    variables: { repository?: string; branch?: string; input?: { branch: { id: string }; expectedHeadOid: string } };
+  }): Response {
+    if (body.query.startsWith("query JiveSourceBranch")) {
+      const repository = this.repositories.find(({ id }) => "repo-" + id === body.variables.repository);
+      if (!repository || body.variables.branch !== "refs/heads/" + repository.default_branch) {
+        return Response.json({ data: { node: null } });
+      }
+      return Response.json({ data: { node: { id: "repo-" + repository.id, ref: {
+        id: "branch-" + repository.id, name: repository.default_branch, prefix: "refs/heads/", target: { oid: this.sourceHead },
+      } } } });
+    }
+    const input = body.variables.input;
+    if (!body.query.startsWith("mutation JiveSourceCommit") || !input ||
+        !this.repositories.some(({ id }) => input.branch.id === "branch-" + id)) {
+      return Response.json({ errors: [{ message: "branch missing" }] });
+    }
+    if (this.changeSourceHeadBeforeWrite) this.sourceHead = "c".repeat(40);
+    const error = this.sourceCommitForbidden
+      ? { type: "FORBIDDEN", message: "Protected branch rules prevent this commit." }
+      : input.expectedHeadOid !== this.sourceHead
+        ? { type: "STALE_DATA", message: `Expected branch to point to "${input.expectedHeadOid}" but it did not. Pull and try again.` }
+        : undefined;
+    if (error) return Response.json({
+      data: { createCommitOnBranch: null },
+      errors: [{ ...error, path: ["createCommitOnBranch"], locations: [{ line: 2, column: 3 }] }],
+    });
+    this.sourceHead = SOURCE_COMMIT;
+    return Response.json({ data: { createCommitOnBranch: { commit: { oid: SOURCE_COMMIT } } } });
   }
 
   private oauth(form: URLSearchParams): Response {
